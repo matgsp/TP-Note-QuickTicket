@@ -1,0 +1,163 @@
+networks:
+  qt-front:
+  qt-back:
+
+volumes:
+  catalog-db-data:
+  orders-db-data:
+
+services:
+  # ---------------------------------------------------------------- web
+  web:
+    build: ./quickticket/web
+    environment:
+      CATALOG_URL: http://catalog-api:8000
+      ORDERS_URL: http://orders-api:4000
+    ports:
+      - "${WEB_HOST_PORT}:80"
+    depends_on:
+      catalog-api:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+    networks: [qt-front]
+    restart: unless-stopped
+
+  # ---------------------------------------------------------- catalog-api
+  catalog-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${CATALOG_DB_USER}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD}
+      POSTGRES_DB: ${CATALOG_DB_NAME}
+    volumes:
+      - catalog-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CATALOG_DB_USER} -d ${CATALOG_DB_NAME}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [qt-back]
+    restart: unless-stopped
+
+  # Tache ponctuelle : cree la table concerts et l'alimente, puis s'arrete (exit 0).
+  catalog-seed:
+    build: ./quickticket/catalog-api
+    command: ["python", "seed.py"]
+    environment:
+      DB_HOST: catalog-db
+      DB_PORT: "5432"
+      DB_USER: ${CATALOG_DB_USER}
+      DB_PASSWORD: ${CATALOG_DB_PASSWORD}
+      DB_NAME: ${CATALOG_DB_NAME}
+      DEPLOYED_BY: ${DEPLOYED_BY}
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+    networks: [qt-back]
+    restart: "no"
+
+  catalog-api:
+    build: ./quickticket/catalog-api
+    environment:
+      DB_HOST: catalog-db
+      DB_PORT: "5432"
+      DB_USER: ${CATALOG_DB_USER}
+      DB_PASSWORD: ${CATALOG_DB_PASSWORD}
+      DB_NAME: ${CATALOG_DB_NAME}
+      DEPLOYED_BY: ${DEPLOYED_BY}
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+      catalog-seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [qt-front, qt-back]
+    restart: unless-stopped
+
+  # ----------------------------------------------------------- orders-api
+  orders-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${ORDERS_DB_USER}
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD}
+      POSTGRES_DB: ${ORDERS_DB_NAME}
+    volumes:
+      - orders-db-data:/var/lib/postgresql/data
+      # Execute automatiquement au tout premier demarrage (volume vide) : pattern officiel
+      # de l'image postgres, on ne touche pas au contenu du script.
+      - ./quickticket/db/orders-init.sql:/docker-entrypoint-initdb.d/orders-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ORDERS_DB_USER} -d ${ORDERS_DB_NAME}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [qt-back]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [qt-back]
+    restart: unless-stopped
+
+  orders-api:
+    build: ./quickticket/orders-api
+    environment:
+      DB_HOST: orders-db
+      DB_PORT: "5432"
+      DB_USER: ${ORDERS_DB_USER}
+      DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      DB_NAME: ${ORDERS_DB_NAME}
+      CATALOG_URL: http://catalog-api:8000
+      REDIS_URL: redis://redis:6379
+      PORT: "4000"
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      catalog-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:4000/healthz', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [qt-front, qt-back]
+    restart: unless-stopped
+
+  # --------------------------------------------------------------- worker
+  worker:
+    build: ./quickticket/worker
+    environment:
+      REDIS_URL: redis://redis:6379
+      ORDERS_URL: http://orders-api:4000
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT}
+      DEPLOYED_BY: ${DEPLOYED_BY}
+    depends_on:
+      redis:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    networks: [qt-back]
+    restart: unless-stopped
+
+  # -------------------------------------------------------------- mailpit
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "8025:8025"
+    networks: [qt-back]
+    restart: unless-stopped
